@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import useGridState from "./hooks/useGridState";
 import { parseKey } from "./utils/cellUtils";
 import Sidebar from "./components/Sidebar/Sidebar";
@@ -6,6 +6,8 @@ import GridCanvas from "./components/GridCanvas";
 import TopBar from "./components/TopBar/TopBar";
 import ResetModal from "./components/Modals/ResetModal";
 import MemoPanel from "./components/MemoPanel/MemoPanel";
+import { nativeFileHandleFromPath } from "./electron/fsShim";
+import { GRID_LINE_WIDTH_DEFAULT } from "./constants";
 
 export default function App() {
   const state = useGridState();
@@ -20,6 +22,9 @@ export default function App() {
   // Row shading (View menu): "none" (default) or "alternate"
   const [rowShading, setRowShading] = useState("none");
 
+  // Grid line width (View menu), in screen px; also used by PNG/SVG export
+  const [gridLineWidth, setGridLineWidth] = useState(GRID_LINE_WIDTH_DEFAULT);
+
   // Memo pad state
   const [memoOpen, setMemoOpen] = useState(false);
   const [memoText, setMemoText] = useState("");
@@ -27,16 +32,16 @@ export default function App() {
   // Context menu (right-click on canvas → Edit menu at cursor)
   const [contextMenuPos, setContextMenuPos] = useState(null); // {x, y} | null
 
-  // Keep the hook's ref in sync so saveGridmark always writes the latest text
+  // Keep the hook's ref in sync so saveStitchgrid always writes the latest text
   useEffect(() => {
     state.memoTextRef.current = memoText;
   }, [memoText, state.memoTextRef]);
 
-  // Wrap importGridmark so we can restore memoText from the loaded file
-  const importGridmark = useCallback((jsonStr, handle) => {
-    const restoredMemo = state.importGridmark(jsonStr, handle);
+  // Wrap importStitchgrid so we can restore memoText from the loaded file
+  const importStitchgrid = useCallback((jsonStr, handle) => {
+    const restoredMemo = state.importStitchgrid(jsonStr, handle);
     if (typeof restoredMemo === "string") setMemoText(restoredMemo);
-  }, [state.importGridmark]);
+  }, [state.importStitchgrid]);
 
   // Deactivate fill mode when knitting mode, bg editing, or guide-line
   // drawing mode is active — these are mutually exclusive canvas modes.
@@ -94,8 +99,15 @@ export default function App() {
     return () => { document.head.removeChild(style); };
   }, []);
 
-  // Intercept browser/tab close with native prompt only if there are unsaved changes
+  // Intercept browser/tab close with native prompt only if there are unsaved changes.
+  // In the Electron app, beforeunload can't show a prompt (it would just block
+  // the window from closing), so the main process asks us instead and shows
+  // its own "Unsaved changes" dialog — see electron/main.cjs.
   useEffect(() => {
+    const native = window.stitchgridNative;
+    if (native?.isElectron) {
+      return native.onCloseRequest(() => native.respondClose(!!state.dirtyRef.current));
+    }
     const handler = (e) => {
       if (!state.dirtyRef.current) return;
       e.preventDefault();
@@ -103,6 +115,32 @@ export default function App() {
     };
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
+  }, [state.dirtyRef]);
+
+  // Desktop app: open a chart chosen via Explorer's "Open with → StitchGrid"
+  // (at launch, or while already running). Loads it like File → Open, so
+  // Save writes back to that file. Asks first if there are unsaved changes.
+  const importStitchgridRef = useRef(importStitchgrid);
+  importStitchgridRef.current = importStitchgrid;
+  useEffect(() => {
+    const native = window.stitchgridNative;
+    if (!native?.isElectron || !native.onOpenFile) return;
+    const openPath = async (path) => {
+      if (!path) return;
+      if (state.dirtyRef.current && !window.confirm(
+        "You have unsaved changes. Opening this file will discard them. Continue?"
+      )) return;
+      try {
+        const handle = nativeFileHandleFromPath(path);
+        const text = await (await handle.getFile()).text();
+        importStitchgridRef.current(text, handle);
+      } catch (err) {
+        alert("Couldn't open file: " + err.message);
+      }
+    };
+    const unsubscribe = native.onOpenFile(openPath);
+    native.getPendingOpenFile?.().then(openPath).catch(() => {});
+    return unsubscribe;
   }, [state.dirtyRef]);
 
   let selectionInfo = null;
@@ -172,9 +210,11 @@ export default function App() {
         guideLineMode={knittingMode ? false : state.guideLineMode} selectedGuideLineId={knittingMode ? null : state.selectedGuideLineId}
         selectGuideLine={state.selectGuideLine} startGuideLineCreate={state.startGuideLineCreate}
         handlePointerGestureStart={state.handlePointerGestureStart}
+        onPointerCancel={state.onPointerCancel}
         startGuideLineMove={state.startGuideLineMove} startGuideLineCapDrag={state.startGuideLineCapDrag}
         knittingMode={knittingMode} slashedRows={slashedRows} onNextRow={knitNextRow} onPrevRow={knitPrevRow}
         fillMode={fillMode} fillCell={state.fillCell} onFillMouseUp={state.resetFillCell}
+        onFillStrokeStart={state.beginFillStroke} onFillStrokeRevert={state.revertFillStroke}
         onContextMenu={(x, y) => setContextMenuPos({ x, y })}
         findOpen={state.findOpen} findSymbolId={state.findSymbolId} setFindSymbol={state.setFindSymbol}
         findMatches={state.findMatches} findMatchIndex={state.findMatchIndex} findNext={state.findNext} findPrev={state.findPrev}
@@ -187,6 +227,7 @@ export default function App() {
         replaceColorEnabled={state.replaceColorEnabled} setReplaceColorEnabled={state.setReplaceColorEnabled}
         findHighlight={state.findHighlight}
         rowShading={rowShading}
+        gridLineWidth={gridLineWidth}
       />
       <TopBar
         selected={state.selected} setSelected={state.setSelected}
@@ -209,7 +250,7 @@ export default function App() {
         insertColumnsBefore={state.insertColumnsBefore} insertColumnsAfter={state.insertColumnsAfter}
         insertRowBefore={state.insertRowBefore} insertRowAfter={state.insertRowAfter}
         removeSelectedColumns={state.removeSelectedColumns} removeSelectedRows={state.removeSelectedRows}
-        importGridmark={importGridmark} saveGridmark={state.saveGridmark} saveError={state.saveError}
+        importStitchgrid={importStitchgrid} saveStitchgrid={state.saveStitchgrid} saveError={state.saveError} dirtyRef={state.dirtyRef}
         gridRows={state.gridRows} gridCols={state.gridCols}
         guideLines={state.guideLines}
         guideLineMode={state.guideLineMode} toggleGuideLineMode={state.toggleGuideLineMode}
@@ -228,6 +269,7 @@ export default function App() {
         lastUsedSymbolId={state.lastUsedSymbolId}
         placeSymbol={state.placeSymbol}
         rowShading={rowShading} setRowShading={setRowShading}
+        gridLineWidth={gridLineWidth} setGridLineWidth={setGridLineWidth}
         zoom={state.zoom} setZoom={state.setZoom}
       />
       {state.showConfirm && <ResetModal onCancel={() => state.setShowConfirm(false)} onReset={state.resetGrid} />}

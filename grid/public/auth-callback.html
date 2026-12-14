@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>StitchGrid — signing in</title>
+  <style>
+    body { margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center;
+           font-family: Arial, sans-serif; font-size: 14px; color: #4B4B4B; background: #E7E8EC; }
+  </style>
+</head>
+<body>
+  <div id="msg">Finishing sign-in…</div>
+  <script>
+    // Google sign-in popup lands here (see src/auth/googleSignIn.js).
+    // Hand the one-time code to the StitchGrid window that opened us, then
+    // close. Only a same-origin opener receives it.
+    (function () {
+      var p = new URLSearchParams(window.location.search);
+      var payload = {
+        type: "stitchgrid-oauth",
+        code: p.get("code"),
+        error: p.get("error"),
+        error_description: p.get("error_description")
+      };
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage(payload, window.location.origin);
+        window.close();
+      } else {
+        // No opener (popup lost its link to the app): continue in the app
+        // itself, which finishes sign-in from the code in the URL.
+        window.location.replace("./" + window.location.search);
+      }
+    })();
+  </script>
+</body>
+</html>

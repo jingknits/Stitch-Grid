@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback, useEffect, useMemo } from "react";
-import { ROWS, COLS, CELL_SIZE, MAX_HISTORY } from "../constants";
+import { ROWS, COLS, CELL_SIZE, MAX_HISTORY, TOPBAR_HEIGHT } from "../constants";
 import { cellKey, parseKey, cloneCells, removeSpanContaining, resolveRoot } from "../utils/cellUtils";
 import { computeDefaultWidth, svgTree } from "../utils/svgUtils";
 
@@ -206,7 +206,7 @@ export default function useGridState() {
   const [fileName, setFileName] = useState("Untitled");
 
   // ── Local folder browser (File System Access API) ─────────────────────
-  // Lets the user pick a local folder and browse its .json (Gridmark) files
+  // Lets the user pick a local folder and browse its .json (StitchGrid) files
   // in the Sidebar's Files section. showDirectoryPicker is Chromium-only,
   // so the UI feature-detects via fileSystemApiSupported and shows a
   // fallback message elsewhere when it's unavailable.
@@ -391,7 +391,6 @@ export default function useGridState() {
     const { clientWidth, clientHeight } = containerRef.current;
     // The container's own top edge sits under the fixed top bar (it isn't
     // pushed down by it), so the usable vertical space starts below the bar.
-    const TOPBAR_HEIGHT = 48;
     const availW = clientWidth;
     const availH = clientHeight - TOPBAR_HEIGHT;
     if (availW <= 0 || availH <= 0) return;
@@ -720,6 +719,38 @@ export default function useGridState() {
     [mouseToCell]
   );
 
+  // The browser cancelled a pointer (palm rejection, a system gesture, an
+  // alert stealing focus...). It will never send a pointerup, so forget it
+  // here — otherwise activePointers keeps a stale entry and the next single
+  // finger is mistaken for the second finger of a pinch. Any in-progress
+  // pan/pinch/box-select/move-drag is dropped without committing.
+  const onPointerCancel = useCallback((e) => {
+    if (e && e.pointerId !== undefined) {
+      activePointers.current.delete(e.pointerId);
+    }
+    if (activePointers.current.size < 2) {
+      pinchState.current = null;
+    }
+    if (isPanning.current) {
+      isPanning.current = false;
+      if (panRafId.current !== null) {
+        cancelAnimationFrame(panRafId.current);
+        panRafId.current = null;
+      }
+    }
+    if (isDragging.current) {
+      isDragging.current = false;
+      setDragRect(null);
+    }
+    if (isMoveDragging.current) {
+      isMoveDragging.current = false;
+      moveDragStartCell.current = null;
+      moveDragBounds.current = null;
+      setMovingSelection(false);
+      setMoveOffset({ dr: 0, dc: 0 });
+    }
+  }, []);
+
   const onMouseUp = useCallback((e) => {
     if (e && e.pointerId !== undefined) {
       activePointers.current.delete(e.pointerId);
@@ -1040,11 +1071,13 @@ export default function useGridState() {
     setShowConfirm(false);
   };
 
-  const importGridmark = useCallback((jsonStr, handle) => {
+  const importStitchgrid = useCallback((jsonStr, handle) => {
     try {
       const data = JSON.parse(jsonStr);
-      if (data.format !== "gridmark" || !data.cells || !data.symbols) {
-        alert("Invalid Gridmark file.");
+      // "stitchgrid" is the current format name; "gridmark" is what older
+      // versions saved. Both have the same structure, so accept either.
+      if ((data.format !== "stitchgrid" && data.format !== "gridmark") || !data.cells || !data.symbols) {
+        alert("This isn't a StitchGrid chart file.");
         return;
       }
       pushHistory(cells);
@@ -1128,11 +1161,11 @@ export default function useGridState() {
   const guideLinesRefForSave = useRef(guideLines);
   guideLinesRefForSave.current = guideLines;
 
-  // memoText is owned by App.jsx; saveGridmark receives it via this ref,
+  // memoText is owned by App.jsx; saveStitchgrid receives it via this ref,
   // which App.jsx keeps up-to-date by calling setMemoTextRef.
   const memoTextRef = useRef("");
 
-  const buildGridmarkJson = useCallback(() => {
+  const buildStitchgridJson = useCallback(() => {
     const c = cellsRef.current;
     const s = symbolsRef.current;
     const cellsArr = [];
@@ -1143,7 +1176,7 @@ export default function useGridState() {
       .filter((sym) => usedIds.has(sym.id))
       .map((sym) => ({ id: sym.id, name: sym.name, width: sym.width, svgContent: sym.svgContent }));
     return JSON.stringify({
-      format: "gridmark",
+      format: "stitchgrid", // older versions saved "gridmark"; importStitchgrid accepts both
       version: 1,
       gridRows: gridRowsRefForSave.current,
       gridCols: gridColsRefForSave.current,
@@ -1156,9 +1189,9 @@ export default function useGridState() {
     }, null, 2);
   }, []);
 
-  const saveGridmark = useCallback(async () => {
+  const saveStitchgrid = useCallback(async () => {
     setSaveError(null);
-    const json = buildGridmarkJson();
+    const json = buildStitchgridJson();
     const handle = fileHandleRef.current;
 
     // A FileSystemFileHandle is bound to the file it was opened from — writing
@@ -1202,7 +1235,7 @@ export default function useGridState() {
       try {
         const newHandle = await window.showSaveFilePicker({
           suggestedName: fileNameRef.current + ".json",
-          types: [{ description: "Gridmark JSON", accept: { "application/json": [".json"] } }],
+          types: [{ description: "StitchGrid JSON", accept: { "application/json": [".json"] } }],
         });
         const writable = await newHandle.createWritable();
         await writable.write(json);
@@ -1225,13 +1258,13 @@ export default function useGridState() {
       URL.revokeObjectURL(url);
       dirtyRef.current = false;
     }
-  }, [buildGridmarkJson]);
+  }, [buildStitchgridJson]);
 
   // ── Local folder browser ────────────────────────────────────────────────
 
   // Walks a FileSystemDirectoryHandle into the same { __files: [...], sub: {...} }
   // shape as svgTree/customDirectoryTree, so DirectoryPanel-style TreeNode
-  // logic can be reused/mirrored. Only .json files are listed (Gridmark's
+  // logic can be reused/mirrored. Only .json files are listed (StitchGrid's
   // own export format) — file contents aren't read here, just the handle,
   // so opening a large folder stays cheap.
   const buildFolderTree = useCallback(async (dirHandle) => {
@@ -1272,8 +1305,8 @@ export default function useGridState() {
   }, []);
 
   // Opens a file picked from the folder tree onto the grid. Reuses
-  // importGridmark exactly like TopBar's File → Open — passing the file's
-  // own handle means saveGridmark() will write straight back to it
+  // importStitchgrid exactly like TopBar's File → Open — passing the file's
+  // own handle means saveStitchgrid() will write straight back to it
   // afterwards, same as a file opened via the native picker.
   const openFileFromTree = useCallback(async (fileEntry) => {
     if (dirtyRef.current) {
@@ -1285,13 +1318,13 @@ export default function useGridState() {
     try {
       const file = await fileEntry.handle.getFile();
       const text = await file.text();
-      importGridmark(text, fileEntry.handle);
+      importStitchgrid(text, fileEntry.handle);
       setOpenFileId(fileEntry.id);
       setFolderError("");
     } catch (err) {
       setFolderError("Couldn't open that file: " + err.message);
     }
-  }, [importGridmark]);
+  }, [importStitchgrid]);
 
   // ═══════════════════════════════════════════════════════════════════════════
   // COPY / PASTE
@@ -2807,6 +2840,8 @@ export default function useGridState() {
 
     const pointerId = e.pointerId;
     guideLineDragActiveRef.current = true;
+    // Latest live-preview position; committed on pointerup.
+    let latest = null;
     const onMove = (me) => {
       if (pointerId !== undefined && me.pointerId !== pointerId) return;
       const dx = me.clientX - startMx;
@@ -2818,7 +2853,8 @@ export default function useGridState() {
       // endpoint independently) so the line's length never changes.
       const liveStart = clampInt(startStart + alongDelta, 0, maxAlong - length);
       const liveEnd = liveStart + length;
-      setGuideLineDraft({ id, orientation, linePos: liveLinePos, start: liveStart, end: liveEnd });
+      latest = { id, orientation, linePos: liveLinePos, start: liveStart, end: liveEnd };
+      setGuideLineDraft(latest);
     };
     const onUp = (ue) => {
       if (pointerId !== undefined && ue.pointerId !== pointerId) return;
@@ -2826,13 +2862,14 @@ export default function useGridState() {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
       guideLineDragActiveRef.current = false;
-      setGuideLineDraft((draft) => {
-        if (draft && draft.id === id && (draft.linePos !== startLinePos || draft.start !== startStart || draft.end !== startEnd)) {
-          pushHistory(cellsRef.current);
-          setGuideLines((prev) => prev.map((g) => (g.id === id ? { ...g, linePos: draft.linePos, start: draft.start, end: draft.end } : g)));
-        }
-        return null;
-      });
+      // Commit outside any state updater (updaters must stay side-effect
+      // free; StrictMode runs them twice).
+      const draft = latest;
+      if (draft && (draft.linePos !== startLinePos || draft.start !== startStart || draft.end !== startEnd)) {
+        pushHistory(cellsRef.current);
+        setGuideLines((prev) => prev.map((g) => (g.id === id ? { ...g, linePos: draft.linePos, start: draft.start, end: draft.end } : g)));
+      }
+      setGuideLineDraft(null);
     };
     // Touch gesture interrupted by the browser/OS: drop the preview, no commit.
     const onCancel = (ce) => {
@@ -2876,6 +2913,8 @@ export default function useGridState() {
 
     const pointerId = e.pointerId;
     guideLineDragActiveRef.current = true;
+    // Latest live-preview position; committed on pointerup.
+    let latest = null;
     const onMove = (me) => {
       if (pointerId !== undefined && me.pointerId !== pointerId) return;
       const fixedPxX = rect.left + offsetRef.current.x + fixedCol * csWRef.current;
@@ -2910,7 +2949,8 @@ export default function useGridState() {
       start = Math.max(0, start);
       end = Math.min(maxPerp, end);
 
-      setGuideLineDraft({ id, orientation, linePos, start, end });
+      latest = { id, orientation, linePos, start, end };
+      setGuideLineDraft(latest);
     };
     const onUp = (ue) => {
       if (pointerId !== undefined && ue.pointerId !== pointerId) return;
@@ -2918,16 +2958,16 @@ export default function useGridState() {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
       guideLineDragActiveRef.current = false;
-      setGuideLineDraft((draft) => {
-        if (draft && draft.id === id) {
-          const changed = draft.orientation !== gl.orientation || draft.linePos !== gl.linePos || draft.start !== gl.start || draft.end !== gl.end;
-          if (changed) {
-            pushHistory(cellsRef.current);
-            setGuideLines((prev) => prev.map((g) => (g.id === id ? { ...g, orientation: draft.orientation, linePos: draft.linePos, start: draft.start, end: draft.end } : g)));
-          }
+      // Commit outside any state updater (see startGuideLineMove).
+      const draft = latest;
+      if (draft) {
+        const changed = draft.orientation !== gl.orientation || draft.linePos !== gl.linePos || draft.start !== gl.start || draft.end !== gl.end;
+        if (changed) {
+          pushHistory(cellsRef.current);
+          setGuideLines((prev) => prev.map((g) => (g.id === id ? { ...g, orientation: draft.orientation, linePos: draft.linePos, start: draft.start, end: draft.end } : g)));
         }
-        return null;
-      });
+      }
+      setGuideLineDraft(null);
     };
     const onCancel = (ce) => {
       if (pointerId !== undefined && ce.pointerId !== pointerId) return;
@@ -3020,7 +3060,7 @@ export default function useGridState() {
 
   const actionsRef = useRef({});
   actionsRef.current = {
-    undo, redo, clearSelected, copySelected, paste, saveGridmark, moveArrow,
+    undo, redo, clearSelected, copySelected, paste, saveStitchgrid, moveArrow,
     copyGuideLine, cutGuideLine, pasteGuideLine, cancelGuideLineCreate,
   };
 
@@ -3039,7 +3079,7 @@ export default function useGridState() {
         actionsRef.current.cancelGuideLineCreate();
       } else if (ctrl && key === "s") {
         e.preventDefault();
-        actionsRef.current.saveGridmark();
+        actionsRef.current.saveStitchgrid();
       } else if (ctrl && key === "z" && !e.shiftKey) {
         e.preventDefault();
         actionsRef.current.undo();
@@ -3085,17 +3125,44 @@ export default function useGridState() {
   // for every pixel of mouse movement over the same cell.
   const lastFilledKey = useRef(null);
 
+  // A fill "stroke" is one press-drag-release in Fill mode. While a stroke
+  // is active, only its first real color change pushes history, so the
+  // whole stroke is a single undo step — and revertFillStroke() can take
+  // it back cleanly (used when a press turns out to be the first finger of
+  // a pinch, or the browser cancels the touch).
+  // Shape: { entry, savedRedo, savedDirty } — entry is the undo-stack entry
+  // this stroke pushed (null until the first color change).
+  const fillStrokeRef = useRef(null);
+
+  const beginFillStroke = useCallback(() => {
+    lastFilledKey.current = null;
+    fillStrokeRef.current = { entry: null, savedRedo: null, savedDirty: dirtyRef.current };
+  }, []);
+
   const fillCell = useCallback((r, c) => {
     const key = cellKey(r, c);
     if (key === lastFilledKey.current) return;
     lastFilledKey.current = key;
     const color = cellColorRef.current;
+    const stroke = fillStrokeRef.current;
     setCells((prev) => {
       const existing = prev.get(key);
       const currentColor = existing?.color ?? "#ffffff";
       // Only push history if the color is actually changing
       if (currentColor.toLowerCase() !== color.toLowerCase()) {
-        pushHistory(prev);
+        if (!stroke) {
+          pushHistory(prev);
+        } else if (!stroke.entry) {
+          const savedRedo = redoStack.current.slice();
+          const lenBefore = undoStack.current.length;
+          const topBefore = undoStack.current[lenBefore - 1];
+          pushHistory(prev);
+          const top = undoStack.current[undoStack.current.length - 1];
+          if (top && top !== topBefore) {
+            stroke.entry = top;
+            stroke.savedRedo = savedRedo;
+          }
+        }
       }
       const next = cloneCells(prev);
       if (existing) {
@@ -3109,8 +3176,28 @@ export default function useGridState() {
 
   // Reset lastFilledKey when the user lifts the mouse so the next drag
   // can re-fill the same cell if needed.
+  // Also ends the current fill stroke (keeping its changes).
   const resetFillCell = useCallback(() => {
     lastFilledKey.current = null;
+    fillStrokeRef.current = null;
+  }, []);
+
+  // Undo the current fill stroke as if it never happened: restore the
+  // cells, drop its undo entry, and put back the redo stack and dirty flag
+  // it replaced. No-op if the stroke changed nothing, or if something else
+  // has pushed history since (then the stroke is simply kept).
+  const revertFillStroke = useCallback(() => {
+    const stroke = fillStrokeRef.current;
+    fillStrokeRef.current = null;
+    lastFilledKey.current = null;
+    if (!stroke || !stroke.entry) return;
+    const stack = undoStack.current;
+    if (stack[stack.length - 1] !== stroke.entry) return;
+    stack.pop();
+    redoStack.current = stroke.savedRedo || [];
+    setHistoryLen({ undo: stack.length, redo: redoStack.current.length });
+    setCells(new Map(stroke.entry.cells));
+    dirtyRef.current = stroke.savedDirty;
   }, []);
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -3237,7 +3324,6 @@ export default function useGridState() {
   const panToCell = useCallback((r, c) => {
     if (!containerRef.current) return;
     const { clientWidth, clientHeight } = containerRef.current;
-    const TOPBAR_HEIGHT = 48;
     const availH = clientHeight - TOPBAR_HEIGHT;
     setOffset({
       x: clientWidth / 2 - (c + 0.5) * csW,
@@ -3554,16 +3640,16 @@ export default function useGridState() {
     mirrorUp, mirrorDown, mirrorLeft, mirrorRight,
     flipHorizontal, flipVertical,
     movingSelection, moveOffset,
-    clearSelected, clearSelectedColors, colorSelectedCells, cutSelectedSymbols, resetGrid, clearAllCells, clearAllColors, importGridmark, saveGridmark, saveError,
+    clearSelected, clearSelectedColors, colorSelectedCells, cutSelectedSymbols, resetGrid, clearAllCells, clearAllColors, importStitchgrid, saveStitchgrid, saveError,
     showConfirm, setShowConfirm,
     bgImage, bgImageEditing, bgFileInputRef, handleBgImageUpload,
     bgImageStartDrag, bgImageFix, bgImageEdit, bgImageRemove, setBgImageOpacity,
     applyBgImageToColors,
-    onMouseDown, onMouseMove, onMouseUp, onWheel, handlePointerGestureStart,
+    onMouseDown, onMouseMove, onMouseUp, onPointerCancel, onWheel, handlePointerGestureStart,
     dirtyRef,
     fileName, setFileName,
     cellColor, setCellColor,
-    fillCell, resetFillCell,
+    fillCell, resetFillCell, beginFillStroke, revertFillStroke,
     resizeGrid,
     cellAspect, resizeCell,
     memoTextRef,

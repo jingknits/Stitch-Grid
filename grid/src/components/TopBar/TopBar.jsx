@@ -1,38 +1,19 @@
-import { useState, useRef, useCallback, useEffect, useLayoutEffect } from "react";
-import { CELL_SIZE } from "../../constants";
+import { useState, useRef, useCallback, useEffect, useLayoutEffect, lazy, Suspense } from "react";
+import { CELL_SIZE, TOPBAR_HEIGHT, MODE_BAR_WIDTH, IS_ELECTRON, GRID_LINE_WIDTH_MIN, GRID_LINE_WIDTH_MAX, GRID_LINE_WIDTH_STEP } from "../../constants";
 import { buildPngBlob, buildSvgBlob, svgStringToImage, saveBlobWithFormatPicker } from "../../utils/exportUtils";
 import { svgToDataUrl } from "../../utils/svgUtils";
 import ResizeGridModal from "../Modals/ResizeGridModal";
 import ResizeCellModal from "../Modals/ResizeCellModal";
 import ReportIssueModal from "../Modals/ReportIssueModal";
-import helpRaw from "../../help.md?raw";
+import AccountButton from "../Account/AccountButton";
+import { AUTH_ENABLED, SHOW_ACCOUNT_BUTTON } from "../../auth/supabaseClient";
 
-function parseHelpMd(md) {
-  const sections = [];
-  let current = null;
-  for (const raw of md.split("\n")) {
-    const line = raw.trim();
-    if (line.startsWith("## ")) {
-      if (current) sections.push(current);
-      const title = line.slice(3).trim();
-      current = { title, items: [], cols: title === "KEYBOARD SHORTCUTS" };
-    } else if (current && line) {
-      current.items.push(line);
-    }
-  }
-  if (current) sections.push(current);
-  return sections;
-}
-
-const HELP_SECTIONS = parseHelpMd(helpRaw);
+// Full-window help. Loaded on first open so the Markdown renderer it uses
+// isn't part of the app's startup download.
+const HelpViewer = lazy(() => import("../Help/HelpViewer"));
 
 // TODO: replace with your real Web3Forms access key from https://web3forms.com/
 const WEB3FORMS_ACCESS_KEY = "7d145e0d-55d9-4379-9102-d8002d7926d2";
-// The "KEYBOARD SHORTCUTS" section is the only one laid out as key:value
-// pairs (cols) — everything else is prose/bullet content about using the
-// grid itself.
-const GRID_HELP_SECTIONS = HELP_SECTIONS.filter((s) => !s.cols);
-const KEYBOARD_SHORTCUT_SECTIONS = HELP_SECTIONS.filter((s) => s.cols);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MENU ICON SVG PATHS (viewBox "0 0 16 16", fill-rule evenodd)
@@ -492,6 +473,70 @@ function ZoomMenuControl({ zoom, setZoom, disabled }) {
       >
         Reset to 100%
       </button>
+    </div>
+  );
+}
+
+// Grid line width: − / value / + stepper plus a slider, rendered as a custom
+// row in the View dropdown (like ZoomMenuControl, so clicks don't close it).
+function clampGridLineWidth(w) {
+  const stepped = Math.round(w / GRID_LINE_WIDTH_STEP) * GRID_LINE_WIDTH_STEP;
+  return Math.min(GRID_LINE_WIDTH_MAX, Math.max(GRID_LINE_WIDTH_MIN, stepped));
+}
+
+function GridLineWidthMenuControl({ width, setWidth, disabled }) {
+  const commit = (w) => { if (!disabled && setWidth) setWidth(clampGridLineWidth(w)); };
+  const stepBtnStyle = (off) => ({
+    width: 32, height: 32, borderRadius: 4, border: "1px solid #EEEEF2",
+    background: "#FFFFFF", color: "#4B4B4B", cursor: disabled || off ? "default" : "pointer",
+    fontSize: 16, lineHeight: 1, flexShrink: 0, opacity: off ? 0.4 : 1,
+  });
+  const atMin = width <= GRID_LINE_WIDTH_MIN;
+  const atMax = width >= GRID_LINE_WIDTH_MAX;
+
+  return (
+    <div
+      style={{
+        padding: "8px 14px", display: "flex", flexDirection: "column", gap: 8,
+        opacity: disabled ? 0.5 : 1, pointerEvents: disabled ? "none" : "auto",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <span style={{ fontSize: 16, color: "#4B4B4B" }}>Grid Lines</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, justifyContent: "flex-end" }}>
+          <button
+            onClick={(e) => { e.stopPropagation(); commit(width - GRID_LINE_WIDTH_STEP); }}
+            disabled={disabled || atMin}
+            title="Thinner grid lines"
+            style={stepBtnStyle(atMin)}
+          >
+            −
+          </button>
+          <span style={{ minWidth: 44, textAlign: "center", fontSize: 14, color: "#1E1E1E" }}>
+            {width} px
+          </span>
+          <button
+            onClick={(e) => { e.stopPropagation(); commit(width + GRID_LINE_WIDTH_STEP); }}
+            disabled={disabled || atMax}
+            title="Thicker grid lines"
+            style={stepBtnStyle(atMax)}
+          >
+            +
+          </button>
+        </div>
+      </div>
+
+      <input
+        type="range"
+        min={GRID_LINE_WIDTH_MIN}
+        max={GRID_LINE_WIDTH_MAX}
+        step={GRID_LINE_WIDTH_STEP}
+        value={width}
+        disabled={disabled}
+        onClick={(e) => e.stopPropagation()}
+        onChange={(e) => commit(Number(e.target.value))}
+        style={{ width: "100%" }}
+      />
     </div>
   );
 }
@@ -1030,7 +1075,7 @@ function ColorValueFields({ hsv, onCommitHsv }) {
 // (toggled via buttons underneath) plus an eyedropper to the right for
 // sampling any color from the screen; and a shared, in-memory
 // (session-only) row of recently-picked colors at the bottom.
-function ColorPicker({ colors, setColors, active, setActive, onChange, onCommit, disabled, fillMode }) {
+function ColorPicker({ colors, setColors, active, setActive, onChange, onCommit, disabled, fillMode, placement = "below" }) {
   const [open, setOpen] = useState(false);
   const [hover, setHover] = useState(false);
   const containerRef = useRef(null);
@@ -1095,14 +1140,23 @@ function ColorPicker({ colors, setColors, active, setActive, onChange, onCommit,
       const btnRect = btn.getBoundingClientRect();
       const panelRect = panel.getBoundingClientRect();
 
-      let left = btnRect.left;
-      left = Math.min(left, window.innerWidth - panelRect.width - margin);
-      left = Math.max(left, margin);
+      let left, top;
+      if (placement === "left") {
+        // Mode bar: open beside the button, to its left, top-aligned with it.
+        left = Math.max(margin, btnRect.left - panelRect.width - 8);
+        top = btnRect.top;
+        top = Math.min(top, window.innerHeight - panelRect.height - margin);
+        top = Math.max(top, margin);
+      } else {
+        left = btnRect.left;
+        left = Math.min(left, window.innerWidth - panelRect.width - margin);
+        left = Math.max(left, margin);
 
-      let top = btnRect.bottom + 6;
-      if (top + panelRect.height > window.innerHeight - margin) {
-        const above = btnRect.top - panelRect.height - 6;
-        top = above >= margin ? above : Math.max(margin, window.innerHeight - panelRect.height - margin);
+        top = btnRect.bottom + 6;
+        if (top + panelRect.height > window.innerHeight - margin) {
+          const above = btnRect.top - panelRect.height - 6;
+          top = above >= margin ? above : Math.max(margin, window.innerHeight - panelRect.height - margin);
+        }
       }
 
       setCoords({ top, left });
@@ -1110,7 +1164,7 @@ function ColorPicker({ colors, setColors, active, setActive, onChange, onCommit,
     measure();
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [open]);
+  }, [open, placement]);
 
   // Live push while dragging the SV square: update shared color state +
   // cellColor, but debounced so a fast drag doesn't re-render the grid
@@ -1274,6 +1328,10 @@ function ColorPicker({ colors, setColors, active, setActive, onChange, onCommit,
   );
 }
 
+// Electron title bar: interactive parts of the top bar must opt out of the
+// window-drag region or they'd move the window instead of being clickable.
+const NO_DRAG = IS_ELECTRON ? { WebkitAppRegion: "no-drag" } : null;
+
 function ModeBtn({ svg, label, active, onClick, disabled, disabledCursor }) {
   const [hov, setHov] = useState(false);
   const color = disabled ? "#AAAAAA" : active ? "#007ACC" : hov ? "#4B4B4B" : "#8A8A8A";
@@ -1401,115 +1459,6 @@ function FileNameDisplay({ fileName, setFileName }) {
       onMouseLeave={(e) => { e.currentTarget.style.color = "#8A8A8A"; e.currentTarget.style.background = "transparent"; }}
     >
       {fileName}
-    </div>
-  );
-}
-
-// Renders item strings with **bold** and `code` markup
-function HelpText({ text }) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return (
-    <>
-      {parts.map((part, i) => {
-        if (part.startsWith("**") && part.endsWith("**"))
-          return <strong key={i} style={{ color: "#4B4B4B", fontWeight: 400 }}>{part.slice(2, -2)}</strong>;
-        if (part.startsWith("`") && part.endsWith("`"))
-          return <code key={i} style={{ background: "#E7E8EC", color: "#007ACC", borderRadius: 3, padding: "1px 5px", fontSize: 11, fontFamily: "Arial, sans-serif" }}>{part.slice(1, -1)}</code>;
-        return part;
-      })}
-    </>
-  );
-}
-
-
-
-function HelpModal({ title, sections, onClose }) {
-  return (
-    <div
-      onClick={onClose}
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "rgba(0,0,0,0.7)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        zIndex: 200,
-      }}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          background: "#E7E8EC",
-          border: "1px solid #EEEEF2",
-          borderRadius: 12,
-          padding: "24px 28px",
-          maxWidth: 520,
-          maxHeight: "80vh",
-          overflowY: "auto",
-        }}
-      >
-        <div
-          style={{
-            color: "#C42B1C",
-            fontSize: 20,
-            fontWeight: 400,
-            letterSpacing: 2,
-            marginBottom: 16,
-            textAlign: "left",
-          }}
-        >
-          {title}
-        </div>
-        {sections.map((section) => (
-          <div key={section.title} style={{ marginBottom: 14 }}>
-            <div
-              style={{
-                color: "#007ACC",
-                fontSize: 13,
-                fontWeight: 400,
-                letterSpacing: 1,
-                marginBottom: 4,
-                textAlign: "left",
-              }}
-            >
-              {section.title}
-            </div>
-            {section.cols ? (
-              <div style={{ display: "grid", gridTemplateColumns: "max-content 1fr", gap: "1px 12px", paddingLeft: 8 }}>
-                {section.items.map((item, i) => {
-                  // Real shortcut lines look like "**ctrl + z:** undo" —
-                  // the bold wraps *around* the colon, so a naive
-                  // first-colon split would leave stray "**" on both
-                  // sides. Match that shape explicitly; fall back to a
-                  // plain colon split (with any "**" stripped) for
-                  // anything that doesn't fit it.
-                  const match = item.match(/^\*\*(.+?):\*\*\s*(.*)$/);
-                  let key, val;
-                  if (match) {
-                    key = match[1];
-                    val = match[2];
-                  } else {
-                    const colon = item.indexOf(":");
-                    key = (colon !== -1 ? item.slice(0, colon) : item).replace(/\*\*/g, "");
-                    val = (colon !== -1 ? item.slice(colon + 1).trim() : "").replace(/\*\*/g, "");
-                  }
-                  return [
-                    <span key={`k${i}`} style={{ color: "#4B4B4B", fontSize: 12, fontWeight: 400, lineHeight: 1.8, whiteSpace: "nowrap", textAlign: "left" }}>{key}</span>,
-                    <span key={`v${i}`} style={{ color: "#8A8A8A", fontSize: 12, lineHeight: 1.8, textAlign: "left" }}>{val}</span>,
-                  ];
-                })}
-              </div>
-            ) : (
-              section.items.map((item, i) => (
-                <div key={i} style={{ color: "#8A8A8A", fontSize: 12, lineHeight: 1.7, paddingLeft: 8, textAlign: "left" }}>
-                  <HelpText text={item} />
-                </div>
-              ))
-            )}
-          </div>
-        ))}
-      </div>
     </div>
   );
 }
@@ -1653,7 +1602,7 @@ function ContextEditMenu({ items, x, y, onClose, lastUsedSymbol, onUseLastSymbol
 // TOP BAR
 // ═══════════════════════════════════════════════════════════════════════════════
 
-export default function TopBar({ selected, setSelected, historyLen, undo, redo, clipboard, copySelected, paste, colorClipboard, copySelectedColor, pasteColor, symbolClipboard, copySelectedSymbol, pasteSymbol, cutSelectedSymbols, mirrorUp, mirrorDown, mirrorLeft, mirrorRight, flipHorizontal, flipVertical, clearSelected, clearSelectedColors, colorSelectedCells, clearAllCells, clearAllColors, setShowConfirm, cells, symbols, bgImage, bgImageEditing, bgFileInputRef, handleBgImageUpload, bgImageFix, bgImageEdit, bgImageRemove, applyBgImageToColors, addColumn, addRow, insertColumnsBefore, insertColumnsAfter, insertRowBefore, insertRowAfter, removeSelectedColumns, removeSelectedRows, importGridmark, saveGridmark, saveError, resizeGrid, resizeCell, cellAspect, gridRows, gridCols, knittingMode, toggleKnittingMode, fileName, setFileName, cellColor, setCellColor, fillMode, setFillMode, fitGridToPage, memoOpen, onMemoToggle, contextMenuPos, onContextMenuClose, openFind, openReplace, lastUsedSymbolId, placeSymbol, rowShading = "none", setRowShading, zoom, setZoom, saveGroup, guideLines = [], guideLineMode = false, toggleGuideLineMode, selectedGuideLineId = null, guideLineClipboard = null, copyGuideLine, cutGuideLine, pasteGuideLine }) {
+export default function TopBar({ selected, setSelected, historyLen, undo, redo, clipboard, copySelected, paste, colorClipboard, copySelectedColor, pasteColor, symbolClipboard, copySelectedSymbol, pasteSymbol, cutSelectedSymbols, mirrorUp, mirrorDown, mirrorLeft, mirrorRight, flipHorizontal, flipVertical, clearSelected, clearSelectedColors, colorSelectedCells, clearAllCells, clearAllColors, setShowConfirm, cells, symbols, bgImage, bgImageEditing, bgFileInputRef, handleBgImageUpload, bgImageFix, bgImageEdit, bgImageRemove, applyBgImageToColors, addColumn, addRow, insertColumnsBefore, insertColumnsAfter, insertRowBefore, insertRowAfter, removeSelectedColumns, removeSelectedRows, importStitchgrid, saveStitchgrid, saveError, dirtyRef, resizeGrid, resizeCell, cellAspect, gridRows, gridCols, knittingMode, toggleKnittingMode, fileName, setFileName, cellColor, setCellColor, fillMode, setFillMode, fitGridToPage, memoOpen, onMemoToggle, contextMenuPos, onContextMenuClose, openFind, openReplace, lastUsedSymbolId, placeSymbol, rowShading = "none", setRowShading, gridLineWidth = 1, setGridLineWidth, zoom, setZoom, saveGroup, guideLines = [], guideLineMode = false, toggleGuideLineMode, selectedGuideLineId = null, guideLineClipboard = null, copyGuideLine, cutGuideLine, pasteGuideLine }) {
   const importFileRef = useRef(null);
   const hasContent = cells.size > 0;
   let hasSymbolsUsed = false;
@@ -1666,11 +1615,14 @@ export default function TopBar({ selected, setSelected, historyLen, undo, redo, 
   }, [fileName]);
   const allDisabled = bgImageEditing || knittingMode;
   const menusDisabled = allDisabled;
+  // View-only controls (grid line width, fit to page, zoom) stay usable in
+  // knitting mode; they're only off while editing the background image.
+  const viewControlsDisabled = bgImageEditing;
   const hasSel = selected.size > 0;
   const lastUsedSymbol = symbols.find((s) => s.id === lastUsedSymbolId) || null;
   const [showResizeModal, setShowResizeModal] = useState(false);
   const [showResizeCellModal, setShowResizeCellModal] = useState(false);
-  // null | "grid" | "shortcuts" — which Help modal (if any) is open.
+  // null | { page, anchor } — the full-window help viewer, if open.
   const [helpModal, setHelpModal] = useState(null);
   const [showReportIssueModal, setShowReportIssueModal] = useState(false);
 
@@ -1681,15 +1633,20 @@ export default function TopBar({ selected, setSelected, historyLen, undo, redo, 
   const [activeColorSlot, setActiveColorSlot] = useState(0);
 
   const handleImport = useCallback(async () => {
+    // Opening a file replaces the current chart — ask first if there are
+    // unsaved changes (same prompt as the Files panel and "Open with").
+    if (dirtyRef?.current && !window.confirm(
+      "You have unsaved changes. Opening this file will discard them. Continue?"
+    )) return;
     if (window.showOpenFilePicker) {
       try {
         const [handle] = await window.showOpenFilePicker({
-          types: [{ description: "Gridmark JSON", accept: { "application/json": [".json"] } }],
+          types: [{ description: "StitchGrid JSON", accept: { "application/json": [".json"] } }],
           multiple: false,
         });
         const file = await handle.getFile();
         const text = await file.text();
-        importGridmark(text, handle);
+        importStitchgrid(text, handle);
       } catch (err) {
         if (err.name === "AbortError") return;
         alert("Failed to open file: " + err.message);
@@ -1697,7 +1654,7 @@ export default function TopBar({ selected, setSelected, historyLen, undo, redo, 
     } else {
       importFileRef.current?.click();
     }
-  }, [importGridmark]);
+  }, [importStitchgrid, dirtyRef]);
 
   const editItems = [
     { icon: { d: ICON_PATHS.undo }, label: "Undo", shortcut: modKey("Z"), onClick: undo, disabled: menusDisabled || historyLen.undo === 0 },
@@ -1806,6 +1763,11 @@ export default function TopBar({ selected, setSelected, historyLen, undo, redo, 
       onClick: () => setRowShading("alternate"),
       disabled: menusDisabled,
     },
+    {
+      custom: true,
+      key: "grid-line-width-control",
+      content: <GridLineWidthMenuControl width={gridLineWidth} setWidth={setGridLineWidth} disabled={viewControlsDisabled} />,
+    },
     { divider: true },
     { icon: { d: ICON_PATHS.backgroundImage }, label: "Background Image", color: "#4B4B4B", onClick: () => bgFileInputRef.current?.click(), disabled: menusDisabled || knittingMode },
     { icon: { d: ICON_PATHS.edit }, label: "Edit Background Image", color: "#4B4B4B", onClick: bgImageEdit, disabled: menusDisabled || !bgImage },
@@ -1814,11 +1776,11 @@ export default function TopBar({ selected, setSelected, historyLen, undo, redo, 
     { divider: true },
     { icon: { d: ICON_PATHS.memo }, label: "Memo", color: "#4B4B4B", onClick: onMemoToggle, disabled: menusDisabled },
     { divider: true },
-    { icon: { d: ICON_PATHS.fitToPage }, label: "Fit to Page", color: "#007ACC", onClick: fitGridToPage, disabled: menusDisabled },
+    { icon: { d: ICON_PATHS.fitToPage }, label: "Fit to Page", color: "#007ACC", onClick: fitGridToPage, disabled: viewControlsDisabled },
     {
       custom: true,
       key: "zoom-control",
-      content: <ZoomMenuControl zoom={zoom} setZoom={setZoom} disabled={menusDisabled} />,
+      content: <ZoomMenuControl zoom={zoom} setZoom={setZoom} disabled={viewControlsDisabled} />,
     },
   ];
 
@@ -1851,34 +1813,84 @@ export default function TopBar({ selected, setSelected, historyLen, undo, redo, 
         { ext: ".svg", description: "SVG image", mime: "image/svg+xml" },
         { ext: ".png", description: "PNG image", mime: "image/png" },
       ],
-      fileName || "gridmark-export",
+      fileName || "stitchgrid-export",
       async (ext) => ext === ".png"
-        ? buildPngBlob(cells, symbols, cellSize, guideLines)
-        : buildSvgBlob(cells, symbols, cellSize, guideLines),
+        ? buildPngBlob(cells, symbols, cellSize, guideLines, gridLineWidth)
+        : buildSvgBlob(cells, symbols, cellSize, guideLines, gridLineWidth),
     );
-  }, [cells, symbols, cellAspect, fileName, guideLines]);
+  }, [cells, symbols, cellAspect, fileName, guideLines, gridLineWidth]);
 
   const fileItems = [
     { icon: { d: ICON_PATHS.import }, label: "Import", color: "#8250DF", onClick: handleImport, disabled: menusDisabled },
     { divider: true },
-    { icon: { d: ICON_PATHS.save }, label: "Save", shortcut: modKey("S"), onClick: saveGridmark, disabled: menusDisabled || !hasContent },
+    { icon: { d: ICON_PATHS.save }, label: "Save", shortcut: modKey("S"), onClick: saveStitchgrid, disabled: menusDisabled || !hasContent },
     { icon: { d: ICON_PATHS.saveAs }, label: "Save as", onClick: saveAs, disabled: menusDisabled || !hasContent },
     { icon: { d: ICON_PATHS.listSelect }, label: "Save Legend", onClick: saveLegend, disabled: menusDisabled || !hasSymbolsUsed },
   ];
 
+  // Select / Guide Line / Fill mode buttons + colour picker. Rendered in the
+  // top bar on the web, and in the vertical mode bar in the desktop app.
+  const modeControls = (
+    <>
+      <ModeBtn svg={MOUSE_POINTER_SVG} label="Select mode" active={!fillMode && !guideLineMode} onClick={() => { setFillMode(false); if (guideLineMode) toggleGuideLineMode(); }} disabled={allDisabled} />
+      <ModeBtn
+        svg={GUIDE_LINE_MODE_SVG}
+        label="Guide line mode"
+        active={guideLineMode}
+        onClick={() => {
+          toggleGuideLineMode();
+          setSelected(new Set());
+        }}
+        disabled={allDisabled}
+      />
+      <ModeBtn
+        svg={COLOR_FILL_SVG}
+        label="Fill mode"
+        active={fillMode}
+        onClick={() => {
+          setFillMode(true);
+          setSelected(new Set());
+          if (guideLineMode) toggleGuideLineMode();
+        }}
+        disabled={allDisabled}
+      />
+      <ColorPicker
+        colors={colorSlots}
+        setColors={setColorSlots}
+        active={activeColorSlot}
+        setActive={setActiveColorSlot}
+        onChange={setCellColor}
+        onCommit={(hex) => { if (!fillMode && hasSel) colorSelectedCells(hex); }}
+        disabled={menusDisabled || (!fillMode && !hasSel)}
+        fillMode={fillMode}
+        // Below the button in both layouts. On desktop, "left" opened it
+        // straight over the Selection HUD; below the mode bar it clears it.
+        placement="below"
+      />
+    </>
+  );
+
   return (
     <>
+      {/* Top bar. In the Electron app it is also the window's title bar:
+          empty space drags the window (double-click maximizes), interactive
+          parts are marked no-drag, and Windows draws its own minimize /
+          maximize / close buttons over the right end (titleBarOverlay in
+          electron/main.cjs, sized to TOPBAR_HEIGHT). */}
       <div style={{
         position: "fixed", top: 0, left: 0, right: 0, zIndex: 50,
+        height: TOPBAR_HEIGHT, boxSizing: "border-box",
         display: "flex", alignItems: "center", justifyContent: "space-between",
         padding: "6px 12px",
         background: "#DDDDDD",
         borderBottom: bgImageEditing ? "1px solid #CA5010" : "1px solid #EEEEF2",
+        ...(IS_ELECTRON ? { WebkitAppRegion: "drag", userSelect: "none" } : null),
       }}>
         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
           <div style={{ display: "flex", alignItems: "center", padding: "0 8px 0 2px" }}>
             <AppGridIcon size={18} />
           </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 4, ...NO_DRAG }}>
           <DropdownMenu label="File" items={fileItems} disabled={menusDisabled} />
           <DropdownMenu label="Edit" items={editItems} disabled={menusDisabled} minWidth={240} />
           <DropdownMenu label="Insert" items={insertItems} disabled={menusDisabled} />
@@ -1886,62 +1898,64 @@ export default function TopBar({ selected, setSelected, historyLen, undo, redo, 
           <DropdownMenu
             label="Help"
             items={[
-              { label: "Grid Help", onClick: () => setHelpModal("grid"), noIcon: true },
-              { label: "Keyboard Shortcuts", onClick: () => setHelpModal("shortcuts"), noIcon: true },
+              { label: "Grid Help", onClick: () => setHelpModal({ page: "file", anchor: null }), noIcon: true },
+              { label: "Keyboard Shortcuts", onClick: () => setHelpModal({ page: "help", anchor: "keyboard-shortcuts" }), noIcon: true },
               { label: "Report Issue", onClick: () => setShowReportIssueModal(true), noIcon: true },
             ]}
           />
+          </div>
         </div>
 
-        <FileNameDisplay fileName={fileName} setFileName={setFileName} />
+        {/* File name. In the desktop app it's centered in the window (the right
+            side of the bar is empty there); on the web it sits between the
+            menus and the mode controls as before. */}
+        <div style={IS_ELECTRON ? { position: "absolute", left: "50%", transform: "translateX(-50%)", ...NO_DRAG } : undefined}>
+          <FileNameDisplay fileName={fileName} setFileName={setFileName} />
+        </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 4, ...NO_DRAG }}>
+          {!IS_ELECTRON && modeControls}
           {fillMode && (
             <style>{`[data-grid-canvas], [data-grid-canvas] * { cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath fill-rule='evenodd' clip-rule='evenodd' fill='%23ffffff' stroke='%23000' stroke-width='1' d='M20 14c-.092.064-2 2.083-2 3.5 0 1.494.949 2.448 2 2.5.906.044 2-.891 2-2.5 0-1.5-1.908-3.436-2-3.5zM9.586 20c.378.378.88.586 1.414.586s1.036-.208 1.414-.586l7-7-.707-.707L11 4.586 8.707 2.293 7.293 3.707 9.586 6 4 11.586c-.378.378-.586.88-.586 1.414s.208 1.036.586 1.414L9.586 20zM11 7.414 16.586 13H5.414L11 7.414z'/%3E%3C/svg%3E") 10 20, crosshair !important; }`}</style>
           )}
-          <ModeBtn svg={MOUSE_POINTER_SVG} label="Select mode" active={!fillMode && !guideLineMode} onClick={() => { setFillMode(false); if (guideLineMode) toggleGuideLineMode(); }} disabled={allDisabled} />
-          <ModeBtn
-            svg={GUIDE_LINE_MODE_SVG}
-            label="Guide line mode"
-            active={guideLineMode}
-            onClick={() => {
-              toggleGuideLineMode();
-              setSelected(new Set());
-            }}
-            disabled={allDisabled}
-          />
-          <ModeBtn
-            svg={COLOR_FILL_SVG}
-            label="Fill mode"
-            active={fillMode}
-            onClick={() => {
-              setFillMode(true);
-              setSelected(new Set());
-              if (guideLineMode) toggleGuideLineMode();
-            }}
-            disabled={allDisabled}
-          />
-          <ColorPicker
-            colors={colorSlots}
-            setColors={setColorSlots}
-            active={activeColorSlot}
-            setActive={setActiveColorSlot}
-            onChange={setCellColor}
-            onCommit={(hex) => { if (!fillMode && hasSel) colorSelectedCells(hex); }}
-            disabled={menusDisabled || (!fillMode && !hasSel)}
-            fillMode={fillMode}
-          />
+          {/* Account (web only): far right, after the mode controls, behind a
+              thin divider — where people expect it, and clear of the menus. */}
+          {AUTH_ENABLED && SHOW_ACCOUNT_BUTTON && (
+            <>
+              <div style={{ width: 1, height: 22, background: "#C8C8C8", margin: "0 6px 0 8px" }} />
+              <AccountButton dirtyRef={dirtyRef} />
+            </>
+          )}
           <input type="file" accept=".json" ref={importFileRef} style={{ display: "none" }} onChange={(e) => {
             const file = e.target.files?.[0];
             if (!file) return;
             const reader = new FileReader();
-            reader.onload = (ev) => { importGridmark(ev.target.result, null); };
+            reader.onload = (ev) => { importStitchgrid(ev.target.result, null); };
             reader.readAsText(file);
             e.target.value = "";
           }} />
           <input type="file" accept="image/*" ref={bgFileInputRef} style={{ display: "none" }} onChange={handleBgImageUpload} />
         </div>
       </div>
+
+      {/* Desktop app only: mode bar — vertical strip on the right, just
+          below the top bar, only as tall as its buttons (Select, Guide Line,
+          Fill, then the colour picker). The web version keeps these
+          controls in the top bar's right group instead. */}
+      {IS_ELECTRON && (
+        <div style={{
+          position: "fixed", top: TOPBAR_HEIGHT, right: 0, zIndex: 50,
+          width: MODE_BAR_WIDTH, boxSizing: "border-box",
+          display: "flex", flexDirection: "column", alignItems: "center", gap: 6,
+          padding: "8px 0",
+          background: "#F3F3F3", // same as the Sidebar background
+          borderLeft: "1px solid #EEEEF2",
+          borderBottom: "1px solid #EEEEF2",
+          borderBottomLeftRadius: 8,
+        }}>
+          {modeControls}
+        </div>
+      )}
       {saveError && (
         <div style={{
           position: "fixed", top: 48, left: "50%", transform: "translateX(-50%)", zIndex: 200,
@@ -1967,11 +1981,14 @@ export default function TopBar({ selected, setSelected, historyLen, undo, redo, 
           onResize={(values) => { resizeCell(values); setShowResizeCellModal(false); }}
         />
       )}
-      {helpModal === "grid" && (
-        <HelpModal title="GRID HELP" sections={GRID_HELP_SECTIONS} onClose={() => setHelpModal(null)} />
-      )}
-      {helpModal === "shortcuts" && (
-        <HelpModal  sections={KEYBOARD_SHORTCUT_SECTIONS} onClose={() => setHelpModal(null)} />
+      {helpModal && (
+        <Suspense fallback={null}>
+          <HelpViewer
+            initialPage={helpModal.page}
+            initialAnchor={helpModal.anchor}
+            onClose={() => setHelpModal(null)}
+          />
+        </Suspense>
       )}
       {showReportIssueModal && (
         <ReportIssueModal

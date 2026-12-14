@@ -2,6 +2,7 @@ import { useRef, useEffect, useState, useCallback } from "react";
 import { cellKey, parseKey, resolveRoot } from "../utils/cellUtils";
 import { svgToDataUrl } from "../utils/svgUtils";
 import { NO_SYMBOL, ANY_SYMBOL } from "../hooks/useGridState";
+import { MODE_BAR_WIDTH, IS_ELECTRON, TOPBAR_HEIGHT } from "../constants";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // FIND / REPLACE WINDOW
@@ -509,6 +510,8 @@ export default function GridCanvas({
   fillMode = false,
   fillCell = null,
   onFillMouseUp = null,
+  onFillStrokeStart = null,
+  onFillStrokeRevert = null,
   onContextMenu = null,
   findOpen = false,
   findSymbolId = null,
@@ -532,6 +535,7 @@ export default function GridCanvas({
   setReplaceColorEnabled = null,
   findHighlight = null,
   rowShading = "none",
+  gridLineWidth = 1,
   guideLines = [],
   guideLineDraft = null,
   guideLineMode = false,
@@ -541,6 +545,7 @@ export default function GridCanvas({
   startGuideLineMove = null,
   startGuideLineCapDrag = null,
   handlePointerGestureStart = null,
+  onPointerCancel = null,
 }) {
   const { r0, r1, c0, c1 } = getViewport();
 
@@ -558,17 +563,32 @@ export default function GridCanvas({
   // When null, nav defers to App's slashedRows / onNextRow / onPrevRow.
   const [knittingPartial, setKnittingPartial] = useState(null);
 
-  // Round vs Flat knitting toggle.
-  // "round": odd perimeter rows slash/fill from the right edge, even rows from the left edge.
-  // "flat": no change to existing left-to-right slashing logic.
-  const [roundMode, setRoundMode] = useState(true);
+  // Knitting direction (knitting panel, top-left). Two independent choices:
+  //   knitType:  "round" | "flat"
+  //   startSide: "left"  | "right" — the edge row 1 (the bottom row) starts from
+  // round + left:  every row slashed left to right
+  // round + right: every row slashed right to left
+  // flat  + left:  row 1 left to right, row 2 right to left, and repeat
+  // flat  + right: row 1 right to left, row 2 left to right, and repeat
+  const [knitType, setKnitType] = useState("round");
+  const [startSide, setStartSide] = useState("right");
 
-  // Returns true if the given internal row index should fill/slash right-to-left (round mode, even perimeter row).
-  const isRightToLeftRow = useCallback((r) => {
-    if (!roundMode) return false;
-    const perimNum = gridRows - r;
-    return perimNum % 2 === 0;
-  }, [roundMode, gridRows]);
+  // Row contrast (knitting panel toggle): dims alternate rows (even perimeter
+  // rows) while knitting. Off = no dimming of any cells.
+  const [rowContrast, setRowContrast] = useState(true);
+
+  // Knitting options panel (docked at the left edge) collapsed to a small tab.
+  const [knitPanelCollapsed, setKnitPanelCollapsed] = useState(false);
+
+  // True if the given internal row index is slashed starting from the LEFT
+  // edge (the slash grows left to right as cells are clicked); false means
+  // it starts from the right edge and grows right to left.
+  const isLeftToRightRow = useCallback((r) => {
+    const startsLeft = startSide === "left";
+    if (knitType === "round") return startsLeft;
+    const oddPerimRow = (gridRows - r) % 2 === 1;
+    return oddPerimRow ? startsLeft : !startsLeft;
+  }, [knitType, startSide, gridRows]);
 
   // Effective slashed: all internal rows strictly below the frontier (index > frontier.r)
   // plus whatever App has already committed in slashedRows.
@@ -600,19 +620,19 @@ export default function GridCanvas({
 
   // Next Row: fully slash the frontier row and advance the frontier up one row (r - 1).
   // The frontier row goes from partial-slash to full-slash, and banner count goes up by 1.
-  // "Done" column for a row depends on its fill direction:
-  //   left-to-right (flat, or round even row): done == 0
-  //   right-to-left (round odd row): done == gridCols - 1
+  // "Done" column for a row depends on its slash direction:
+  //   right to left (starts at the right edge): done == 0
+  //   left to right (starts at the left edge):  done == gridCols - 1
   const handleNextRow = useCallback(() => {
     if (knittingPartial !== null) {
       const { r, c } = knittingPartial;
-      const rtl = isRightToLeftRow(r);
+      const rtl = isLeftToRightRow(r);
       const doneC = rtl ? gridCols - 1 : 0;
       if (c !== doneC) {
         setKnittingPartial({ r: r, c: doneC });
       }
       else if (r > 0) {
-        setKnittingPartial({ r: r - 1, c: isRightToLeftRow(r - 1) ? gridCols - 1 : 0 });
+        setKnittingPartial({ r: r - 1, c: isLeftToRightRow(r - 1) ? gridCols - 1 : 0 });
       } else {
         // Already at the topmost row -- slash it and clear
         setKnittingPartial(null);
@@ -621,7 +641,7 @@ export default function GridCanvas({
     } else {
       onNextRow();
     }
-  }, [knittingPartial, onNextRow, isRightToLeftRow, gridCols]);
+  }, [knittingPartial, onNextRow, isLeftToRightRow, gridCols]);
 
   // Prev Row:
   // - If a partial click is active (not at the row's "done" column): first press resets to
@@ -630,13 +650,13 @@ export default function GridCanvas({
   const handlePrevRow = useCallback(() => {
     if (knittingPartial !== null) {
       const { r, c } = knittingPartial;
-      const rtl = isRightToLeftRow(r);
+      const rtl = isLeftToRightRow(r);
       const doneC = rtl ? gridCols - 1 : 0;
       if (c !== doneC) {
         // Clear partial column -- frontier stays on same row, banner count unchanged
-        setKnittingPartial({ r: r + 1, c: isRightToLeftRow(r + 1) ? gridCols - 1 : 0 });
+        setKnittingPartial({ r: r + 1, c: isLeftToRightRow(r + 1) ? gridCols - 1 : 0 });
       } else if (r + 1 < gridRows) {
-        setKnittingPartial({ r: r + 1, c: isRightToLeftRow(r + 1) ? gridCols - 1 : 0 });
+        setKnittingPartial({ r: r + 1, c: isLeftToRightRow(r + 1) ? gridCols - 1 : 0 });
       } else {
         // Frontier was at the very bottom row -- clear entirely
         setKnittingPartial(null);
@@ -644,10 +664,15 @@ export default function GridCanvas({
     } else {
       onPrevRow();
     }
-  }, [knittingPartial, gridRows, onPrevRow]);
+  }, [knittingPartial, gridRows, gridCols, onPrevRow, isLeftToRightRow]);
 
-  // Fill mode — track whether the primary button is held for drag-to-fill
-  const fillDragging = useRef(false);
+  // Fill mode — the active press-drag-release stroke, if any:
+  // { pointerId, startTime, cells: Set<key>, cleanup }. Moves/ups are
+  // tracked with window listeners filtered to that one pointer.
+  const fillStroke = useRef(null);
+  // A press that turns into a pinch within this window (or that never left
+  // its first cell) is treated as "not really a fill" and reverted.
+  const FILL_REVERT_MS = 400;
 
   // Guide-line hit targets: the visible line is only 4px wide, which a
   // finger easily misses (and then starts a new line instead of moving the
@@ -707,30 +732,72 @@ export default function GridCanvas({
     return { r, c };
   }, [containerRef, offset, csW, csH, gridRows, gridCols]);
 
+  // End the active fill stroke. revert=true takes the stroke back only if
+  // it's "young" (started < FILL_REVERT_MS ago, or never left its first
+  // cell); a longer, deliberate stroke is kept even then.
+  const endFillStroke = useCallback((revert = false) => {
+    const s = fillStroke.current;
+    if (!s) return;
+    fillStroke.current = null;
+    s.cleanup();
+    const young = performance.now() - s.startTime < FILL_REVERT_MS || s.cells.size <= 1;
+    if (revert && young && onFillStrokeRevert) onFillStrokeRevert();
+    else onFillMouseUp?.();
+  }, [onFillMouseUp, onFillStrokeRevert]);
+
   const handleFillMouseDown = useCallback((e) => {
     if (!fillMode || !fillCell) return false;
+    // Second finger, middle-click or space-drag: hand off to pan/pinch. If
+    // the first finger had just started filling, undo that stray fill.
+    if (handlePointerGestureStart?.(e)) {
+      endFillStroke(true);
+      return true;
+    }
     if (e.button !== 0) return false;
     if (spaceDown.current) return false;
+    // A new primary press while a stroke is somehow still open: keep it.
+    endFillStroke(false);
     const pos = getCellAt(e);
     if (!pos) return false;
-    fillDragging.current = true;
+
+    const pointerId = e.pointerId;
+    const stroke = { pointerId, startTime: performance.now(), cells: new Set([`${pos.r},${pos.c}`]), cleanup: null };
+    const onMove = (me) => {
+      if (me.pointerId !== pointerId || fillStroke.current !== stroke) return;
+      // Mouse released outside the window without a pointerup reaching us.
+      if (me.pointerType === "mouse" && !(me.buttons & 1)) { endFillStroke(false); return; }
+      const p = getCellAt(me);
+      if (!p) return;
+      stroke.cells.add(`${p.r},${p.c}`);
+      fillCell(p.r, p.c);
+    };
+    const onUp = (ue) => {
+      if (ue.pointerId !== pointerId || fillStroke.current !== stroke) return;
+      endFillStroke(false);
+    };
+    const onCancel = (ce) => {
+      if (ce.pointerId !== pointerId || fillStroke.current !== stroke) return;
+      endFillStroke(true);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    stroke.cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    };
+    fillStroke.current = stroke;
+    onFillStrokeStart?.();
     fillCell(pos.r, pos.c);
     return true;
-  }, [fillMode, fillCell, spaceDown, getCellAt]);
+  }, [fillMode, fillCell, spaceDown, getCellAt, handlePointerGestureStart, endFillStroke, onFillStrokeStart]);
 
-  const handleFillMouseMove = useCallback((e) => {
-    if (!fillMode || !fillCell || !fillDragging.current) return false;
-    if (!(e.buttons & 1)) { fillDragging.current = false; return false; }
-    const pos = getCellAt(e);
-    if (!pos) return false;
-    fillCell(pos.r, pos.c);
-    return true;
-  }, [fillMode, fillCell, getCellAt]);
-
-  const handleFillMouseUp = useCallback(() => {
-    fillDragging.current = false;
-    onFillMouseUp?.();
-  }, [onFillMouseUp]);
+  // Leaving Fill mode (or unmounting) mid-stroke: keep what was filled.
+  useEffect(() => {
+    if (!fillMode) endFillStroke(false);
+  }, [fillMode, endFillStroke]);
+  useEffect(() => () => fillStroke.current?.cleanup(), []);
   let dragHighlight = null;
   let dragSelKeys = null;
   if (dragRect && !movingSelection) {
@@ -754,7 +821,6 @@ export default function GridCanvas({
   const occupiedCells = [];
   const rootCells = [];
   const selectedCells = [];
-  let emptyPathD = "";
 
 
   for (let r = r0; r <= r1; r++) {
@@ -769,8 +835,6 @@ export default function GridCanvas({
         if (cell.spanWidth >= 1) {
           rootCells.push({ r, c, key, cell, x, y });
         }
-      } else {
-        emptyPathD += `M${x},${y}h${csW}M${x},${y}v${csH}`;
       }
 
       const isSel = selected.has(key) || (dragSelKeys !== null && dragSelKeys.has(key));
@@ -779,18 +843,16 @@ export default function GridCanvas({
       }
     }
   }
-  // Build occupiedPathD and occupiedMaskD from root cells only —
-  // only interior vertical lines of multi-cell symbols
-  let occupiedPathD = "";
-  let occupiedMaskD = "";
-  for (const { cell, x, y } of rootCells) {
-    if (cell.spanWidth <= 1) continue; // width-1 symbols have no interior verticals
-    // Interior vertical lines: from the 2nd to the (spanWidth-1)th cell boundary
-    for (let i = 1; i < cell.spanWidth; i++) {
-      const lx = x + i * csW;
-      occupiedPathD += `M${lx},${y}v${csH}`;
-      occupiedMaskD += `M${lx - 1},${y}h2v${csH}h-2Z`;
-    }
+  // Grid lines for the visible range — one straight line per row/column
+  // boundary. Drawn as the top grid layer (above cell colors, symbols and
+  // the background image) so they show through everything.
+  let gridLinesD = "";
+  {
+    const lr1 = Math.min(r1, gridRows - 1), lc1 = Math.min(c1, gridCols - 1);
+    const xa = c0 * csW, xb = (lc1 + 1) * csW;
+    const ya = r0 * csH, yb = (lr1 + 1) * csH;
+    for (let r = r0; r <= lr1 + 1; r++) gridLinesD += `M${xa},${r * csH}H${xb}`;
+    for (let c = c0; c <= lc1 + 1; c++) gridLinesD += `M${c * csW},${ya}V${yb}`;
   }
   const { dr: mdr, dc: mdc } = moveOffset;
   const selectedRootsForMove = new Set();
@@ -810,11 +872,14 @@ export default function GridCanvas({
     return () => el.removeEventListener("wheel", onWheel);
   }, [onWheel, containerRef]);
 
-  // Clear local knitting state when mode is toggled off
+  // Clear local knitting state when mode is toggled off. The knitting panel
+  // is re-opened on every enter/exit, so entering knitting mode always shows
+  // it open (even if it was collapsed last time).
   useEffect(() => {
     if (!knittingMode) {
       setKnittingPartial(null);
     }
+    setKnitPanelCollapsed(false);
   }, [knittingMode]);
 
   // Knitting mode keyboard shortcuts
@@ -865,14 +930,18 @@ export default function GridCanvas({
       }}
       onPointerMove={(e) => {
         handleLongPressMove(e);
-        if (!handleFillMouseMove(e)) onMouseMove(e);
+        // Fill strokes track their own pointer via window listeners
+        // (handleFillMouseDown); this keeps pan/pinch tracking up to date.
+        onMouseMove(e);
       }}
       onPointerUp={(e) => {
         clearLongPress();
-        handleFillMouseUp();
         onMouseUp(e);
       }}
-      onPointerCancel={() => clearLongPress()}
+      onPointerCancel={(e) => {
+        clearLongPress();
+        onPointerCancel?.(e);
+      }}
       onContextMenu={(e) => { e.preventDefault(); onContextMenu?.(e.clientX, e.clientY); }}
     >
       {/* Grid lines — bottom layer, clipped to grid bounds, masked to hide under symbols */}
@@ -881,14 +950,8 @@ export default function GridCanvas({
       >
         <defs>
           <pattern id="smallGrid" width={csW} height={csH} patternUnits="userSpaceOnUse" x={offset.x} y={offset.y}>
-            <path d={`M ${csW} 0 L 0 0 0 ${csH}`} fill="none" stroke="#C9DEF5" strokeWidth="1" />
+            <path d={`M ${csW} 0 L 0 0 0 ${csH}`} fill="none" stroke="#C9DEF5" strokeWidth={gridLineWidth} />
           </pattern>
-          {occupiedMaskD && (
-            <mask id="gridMask">
-              <rect x={offset.x} y={offset.y} width={gridCols * csW} height={gridRows * csH} fill="white" />
-              <path d={occupiedMaskD} fill="black" transform={`translate(${offset.x},${offset.y})`} />
-            </mask>
-          )}
         </defs>
         {/* Alternate row shading — darkens rows whose perimeter row number
             (gridRows - r, same "bottom-right = 1, increasing upward"
@@ -913,7 +976,6 @@ export default function GridCanvas({
           x={offset.x} y={offset.y}
           width={gridCols * csW} height={gridRows * csH}
           fill="url(#smallGrid)"
-          mask={occupiedMaskD ? "url(#gridMask)" : undefined}
         />
       </svg>
 
@@ -1052,12 +1114,6 @@ export default function GridCanvas({
           })}
         </div>
 
-        {/* Grid lines overlay */}
-        <svg style={{ position: "absolute", left: 0, top: 0, width: gridCols * csW, height: gridRows * csH, pointerEvents: "none", zIndex: 3, overflow: "visible" }}>
-          {emptyPathD && <path d={emptyPathD} fill="none" stroke="#C9DEF5" strokeWidth="1" />}
-          {occupiedPathD && <path d={occupiedPathD} fill="none" stroke="#DDDDDD" strokeWidth="1" />}
-        </svg>
-
         {/* Symbol images */}
         <div style={{ position: "absolute", left: 0, top: 0, pointerEvents: "none", zIndex: 4 }}>
           {rootCells.map(({ key, cell, x, y }) => {
@@ -1093,6 +1149,13 @@ export default function GridCanvas({
             );
           })}
         </div>
+
+        {/* Grid lines — above cell colors, symbols and the background image
+            so they are always visible; below perimeter counts, knitting
+            overlays, guide lines and selection. */}
+        <svg style={{ position: "absolute", left: 0, top: 0, width: gridCols * csW, height: gridRows * csH, pointerEvents: "none", zIndex: 5, overflow: "visible" }}>
+          {gridLinesD && <path d={gridLinesD} fill="none" stroke="#C9DEF5" strokeWidth={gridLineWidth} />}
+        </svg>
 
         {/* Guide lines — thicker, distinctly colored lines snapped to grid
             lines. Rendered above symbols so they always read clearly.
@@ -1249,8 +1312,9 @@ export default function GridCanvas({
               const isEven = perimNum % 2 === 0;
               const isSlashed = effectiveSlashed.has(r);
               const isPartialRow = knittingPartial !== null && r === knittingPartial.r;
-              if (!isEven && !isSlashed && !isPartialRow) return null;
-              const rtl = isPartialRow && isRightToLeftRow(r);
+              const isDimmed = rowContrast && isEven;
+              if (!isDimmed && !isSlashed && !isPartialRow) return null;
+              const rtl = isPartialRow && isLeftToRightRow(r);
               return (
                 <div
                   key={`knit-row-${r}`}
@@ -1281,9 +1345,9 @@ export default function GridCanvas({
               ))}
               {knittingPartial !== null && !effectiveSlashed.has(knittingPartial.r) && (
                 <line
-                  x1={isRightToLeftRow(knittingPartial.r) ? 0 : knittingPartial.c * csW}
+                  x1={isLeftToRightRow(knittingPartial.r) ? 0 : knittingPartial.c * csW}
                   y1={knittingPartial.r * csH + csH / 2}
-                  x2={isRightToLeftRow(knittingPartial.r) ? (knittingPartial.c + 1) * csW : gridCols * csW} y2={knittingPartial.r * csH + csH / 2}
+                  x2={isLeftToRightRow(knittingPartial.r) ? (knittingPartial.c + 1) * csW : gridCols * csW} y2={knittingPartial.r * csH + csH / 2}
                   stroke="#C42B1C"
                   strokeWidth={3}
                   opacity={0.8}
@@ -1425,7 +1489,8 @@ export default function GridCanvas({
       {(findOpen || selectionInfo) && (
         <div
           style={{
-            position: "absolute", top: 52, right: 16, zIndex: 32,
+            // Desktop app: sits left of the vertical mode bar (TopBar.jsx) instead of under it.
+            position: "absolute", top: 52, right: IS_ELECTRON ? MODE_BAR_WIDTH + 16 : 16, zIndex: 32,
             display: "flex", alignItems: "flex-start", gap: 8,
           }}
         >
@@ -1523,25 +1588,6 @@ export default function GridCanvas({
         </div>
       )}
 
-      {/* Knitting mode status banner */}
-      {knittingMode && (
-        <div
-          style={{
-            position: "absolute", top: 52, left: "50%", transform: "translateX(-50%)",
-            zIndex: 30, whiteSpace: "nowrap",
-          }}
-        >
-          <div
-            style={{
-              background: "#FBE7F3", border: "1px solid #BF3989", borderRadius: 8,
-              padding: "8px 20px", color: "#BF3989", fontSize: 12, fontWeight: 400,
-              pointerEvents: "none", boxShadow: "0 0 20px rgba(191,57,137,0.2)",
-            }}
-          >
-            🧶 KNITTING MODE — {completedCount} / {gridRows} rows completed
-          </div>
-        </div>
-      )}
 
       {/* BG image editing bottom buttons */}
       {bgImageEditing && bgImage && (
@@ -1576,40 +1622,218 @@ export default function GridCanvas({
         </div>
       )}
 
+      {/* Knitting options panel, docked to the left edge of the canvas under
+          the top bar: Flat/Round, Left/Right start, Row contrast. Collapses
+          to a small tab. Prev/Next Row stay in the bottom bar. */}
+      {knittingMode && (
+        <KnittingOptionsPanel
+          collapsed={knitPanelCollapsed} setCollapsed={setKnitPanelCollapsed}
+          knitType={knitType} setKnitType={setKnitType}
+          startSide={startSide} setStartSide={setStartSide}
+          rowContrast={rowContrast} setRowContrast={setRowContrast}
+        />
+      )}
+
       {/* Knitting mode bottom buttons */}
       {knittingMode && (
         <div
           style={{
             position: "absolute", bottom: 24, left: "50%", transform: "translateX(-50%)",
-            display: "flex", gap: 12, zIndex: 30,
+            display: "flex", alignItems: "center", gap: 12, zIndex: 30,
           }}
         >
-          {[
-            { id: "prev", label: "← Previous Row", onClick: handlePrevRow, color: "#CA5010", hoverBg: "#FDF0E4", borderColor: "#CA5010" },
-            { id: "roundFlat", label: roundMode ? "Round" : "Flat", onClick: () => setRoundMode((prev) => !prev), color: "#007ACC", hoverBg: "#C9DEF5", borderColor: "#007ACC" },
-            { id: "next", label: "Next Row →", onClick: handleNextRow, color: "#107C10", hoverBg: "#DFF6DD", borderColor: "#107C10" },
-          ].map(({ id, label, onClick, color, hoverBg, borderColor }) => (
-            <button
-              key={id}
-              onClick={onClick}
-              onPointerDown={(e) => e.stopPropagation()}
-              onMouseDown={(e) => e.stopPropagation()}
-              style={{
-                padding: "10px 24px", borderRadius: 8,
-                border: `2px solid ${borderColor}`,
-                background: "#E7E8EC", color,
-                fontSize: 13, fontWeight: 400, fontFamily: "inherit",
-                cursor: "pointer", boxShadow: `0 0 12px ${borderColor}33`,
-                transition: "background 0.12s",
-              }}
-              onMouseEnter={(e) => (e.currentTarget.style.background = hoverBg)}
-              onMouseLeave={(e) => (e.currentTarget.style.background = "#E7E8EC")}
-            >
-              {label}
-            </button>
-          ))}
+          <KnitBarButton label="← Previous Row" onClick={handlePrevRow} color="#4B4B4B" borderColor="#E7E8EC" hoverBg="#F3F3F3" />
+          {/* Knitting mode status (same grey as the knitting panel) */}
+          <div
+            style={{
+              background: "#F3F3F3", border: "2px solid #F3F3F3", borderRadius: 8,
+              padding: "10px 20px", color: "#4B4B4B", fontSize: 13, fontWeight: 400,
+              pointerEvents: "none", whiteSpace: "nowrap",
+            }}
+          >
+            KNITTING MODE — {completedCount} / {gridRows} rows completed
+          </div>
+          <KnitBarButton label="Next Row →" onClick={handleNextRow} color="#007ACC" hoverBg="#C9DEF5" />
         </div>
       )}
+    </div>
+  );
+}
+
+// Button used in the knitting-mode bottom bar (Previous / Next Row).
+function KnitBarButton({ label, onClick, color, borderColor = color, hoverBg }) {
+  const [hover, setHover] = useState(false);
+  return (
+    <button
+      onClick={onClick}
+      onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      style={{
+        padding: "10px 24px", borderRadius: 8,
+        border: `2px solid ${borderColor}`,
+        background: hover ? hoverBg : "#FFFFFF", color,
+        fontSize: 13, fontWeight: 400, fontFamily: "inherit",
+        cursor: "pointer",
+        transition: "background 0.12s", whiteSpace: "nowrap",
+      }}
+    >
+      {label}
+    </button>
+  );
+}
+
+// Two-option segmented control used in the knitting panel.
+function KnitSegmented({ options, value, onChange }) {
+  return (
+    <div
+      role="radiogroup"
+      style={{
+        display: "flex", background: "#FFFFFF", border: "1px solid #D0D0D6",
+        borderRadius: 6, padding: 2, gap: 2,
+      }}
+    >
+      {options.map(({ id, label }) => {
+        const on = value === id;
+        return (
+          <button
+            key={id}
+            role="radio"
+            aria-checked={on}
+            onClick={(e) => { e.currentTarget.blur(); onChange(id); }}
+            style={{
+              flex: 1, padding: "5px 0", border: "none", borderRadius: 4,
+              background: on ? "#007ACC" : "transparent",
+              color: on ? "#FFFFFF" : "#4B4B4B",
+              fontSize: 13, fontFamily: "inherit", lineHeight: 1.4,
+              cursor: on ? "default" : "pointer", transition: "background 0.12s",
+            }}
+            onMouseEnter={(e) => { if (!on) e.currentTarget.style.background = "#E7E8EC"; }}
+            onMouseLeave={(e) => { if (!on) e.currentTarget.style.background = "transparent"; }}
+          >
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// Plain-language description of the current direction setting.
+function describeKnitDirection(knitType, startSide) {
+  // Non-breaking spaces keep each "a → b" pair on one line.
+  const first = startSide === "left" ? "left\u00A0→\u00A0right" : "right\u00A0→\u00A0left";
+  const second = startSide === "left" ? "right\u00A0→\u00A0left" : "left\u00A0→\u00A0right";
+  return knitType === "round"
+    ? `Every row ${first}`
+    : `Row 1 ${first}, row 2 ${second}, repeat`;
+}
+
+// Chevron icon for the knitting panel's collapse / expand buttons.
+function KnitChevron({ direction }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        d={direction === "left" ? "M10 3 5 8l5 5" : "M6 3l5 5-5 5"}
+        fill="none" stroke="#4B4B4B" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+// Knitting options panel, docked to the left edge of the canvas directly
+// under the top bar (mirrors the desktop mode bar on the right: #F3F3F3,
+// #EEEEF2 border, rounded bottom corner). Collapses to a small tab.
+function KnittingOptionsPanel({ collapsed, setCollapsed, knitType, setKnitType, startSide, setStartSide, rowContrast, setRowContrast }) {
+  const labelStyle = { fontSize: 11, color: "#6B6B6B", textTransform: "uppercase", letterSpacing: 0.5, lineHeight: 1.4 };
+  const dockStyle = {
+    position: "absolute", top: TOPBAR_HEIGHT, left: 0, zIndex: 31,
+    background: "#F3F3F3", borderRight: "1px solid #EEEEF2", borderBottom: "1px solid #EEEEF2",
+    borderBottomRightRadius: 8, fontFamily: "Arial, sans-serif", lineHeight: 1.4, userSelect: "none",
+  };
+  const stop = {
+    onPointerDown: (e) => e.stopPropagation(),
+    onMouseDown: (e) => e.stopPropagation(),
+    onWheel: (e) => e.stopPropagation(),
+    onContextMenu: (e) => e.stopPropagation(),
+  };
+  const iconBtn = {
+    width: 24, height: 24, padding: 0, border: "none", borderRadius: 4, background: "transparent",
+    display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer",
+  };
+  const hoverOn = (e) => { e.currentTarget.style.background = "#E7E8EC"; };
+  const hoverOff = (e) => { e.currentTarget.style.background = "transparent"; };
+
+  if (collapsed) {
+    return (
+      <div {...stop} style={{ ...dockStyle, padding: 4 }}>
+        <button
+          title="Show knitting options"
+          aria-label="Show knitting options"
+          onClick={(e) => { e.currentTarget.blur(); setCollapsed(false); }}
+          onMouseEnter={hoverOn} onMouseLeave={hoverOff}
+          style={iconBtn}
+        >
+          <KnitChevron direction="right" />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      {...stop}
+      style={{ ...dockStyle, width: 200, padding: "8px 12px 12px", display: "flex", flexDirection: "column", gap: 8 }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginRight: -6 }}>
+        <div style={labelStyle}>Knitting</div>
+        <button
+          title="Hide knitting options"
+          aria-label="Hide knitting options"
+          onClick={(e) => { e.currentTarget.blur(); setCollapsed(true); }}
+          onMouseEnter={hoverOn} onMouseLeave={hoverOff}
+          style={iconBtn}
+        >
+          <KnitChevron direction="left" />
+        </button>
+      </div>
+      <KnitSegmented
+        options={[{ id: "flat", label: "Flat" }, { id: "round", label: "Round" }]}
+        value={knitType}
+        onChange={setKnitType}
+      />
+      <div style={labelStyle}>Start from</div>
+      <KnitSegmented
+        options={[{ id: "left", label: "Left" }, { id: "right", label: "Right" }]}
+        value={startSide}
+        onChange={setStartSide}
+      />
+      <div style={{ fontSize: 12, color: "#4B4B4B" }}>
+        {describeKnitDirection(knitType, startSide)}
+      </div>
+      <div style={{ height: 1, background: "#E0E0E6", margin: "2px 0" }} />
+      <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", fontSize: 13, color: "#4B4B4B" }}>
+        Row contrast
+        <button
+          role="switch"
+          aria-checked={rowContrast}
+          onClick={(e) => { e.currentTarget.blur(); setRowContrast((v) => !v); }}
+          style={{
+            width: 34, height: 20, borderRadius: 10, border: "none", padding: 0,
+            background: rowContrast ? "#007ACC" : "#B8B8C0",
+            position: "relative", cursor: "pointer", transition: "background 0.12s",
+          }}
+        >
+          <span
+            style={{
+              position: "absolute", top: 2, left: rowContrast ? 16 : 2,
+              width: 16, height: 16, borderRadius: "50%", background: "#FFFFFF",
+              transition: "left 0.12s",
+            }}
+          />
+        </button>
+      </label>
     </div>
   );
 }
